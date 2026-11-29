@@ -64,8 +64,7 @@ class ActoNetSession:
             arguments = {"site": self.site, **arguments}
         reply = self.http.post(
             self.url,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                  "params": {"name": name, "arguments": arguments}},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
             headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream"},
             timeout=180,
             allow_redirects=False,
@@ -131,34 +130,60 @@ class ActoNetSession:
                     "excerpt": {"raw": row.get("post_excerpt", "")},
                     "content": {"raw": row.get("post_content", "")},
                 }
+
             return self._translate(url, "wp_read", post, action="get_post", post_id=wanted)
         if "/wp-json/" not in url:
             return requests.get(url, params=params, **kwargs)  # public image check, no credential
         raise ValueError("Unsupported WordPress read through ActoNet")
 
-    def post(self, url: str, data: bytes | None = None, json: dict | None = None,
-             headers: dict | None = None, **_kwargs) -> requests.Response:
+    def post(
+        self, url: str, data: bytes | None = None, json: dict | None = None, headers: dict | None = None, **_kwargs
+    ) -> requests.Response:
         live = {"confirm_live": self.confirm_live}
         if self._route(url, "media") and data is not None:
             name = re.search(r'filename="([^"]+)"', (headers or {}).get("Content-Disposition", ""))
             return self._translate(
-                url, "wp_media", lambda r: {"id": r["media_id"], "source_url": r["url"]},
-                operation="upload", filename=safe_filename(name[1] if name else "image.webp"),
-                data_base64=base64.b64encode(data).decode(), **live)
+                url,
+                "wp_media",
+                lambda r: {"id": r["media_id"], "source_url": r["url"]},
+                operation="upload",
+                filename=safe_filename(name[1] if name else "image.webp"),
+                data_base64=base64.b64encode(data).decode(),
+                **live,
+            )
         media = self._route(url, r"media/(\d+)")
         if media and json is not None and set(json) <= {"title", "alt_text", "caption", "description", "post"}:
             fields = {("post_id" if key == "post" else key): value for key, value in json.items()}
-            return self._translate(url, "wp_media", lambda r: {"id": r["media_id"]},
-                                   operation="update", media_id=int(media[1]), **fields, **live)
+            return self._translate(
+                url,
+                "wp_media",
+                lambda r: {"id": r["media_id"]},
+                operation="update",
+                media_id=int(media[1]),
+                **fields,
+                **live,
+            )
         post = self._route(url, r"posts/(\d+)")
         if post and json is not None and set(json) == {"content"}:
-            return self._translate(url, "wp_content_write", lambda r: {"id": r["post_id"]},
-                                   post_id=int(post[1]), content=json["content"], **live)
+            return self._translate(
+                url,
+                "wp_content_write",
+                lambda r: {"id": r["post_id"]},
+                post_id=int(post[1]),
+                content=json["content"],
+                **live,
+            )
         raise ValueError("Unsupported WordPress write through ActoNet")
 
     def delete(self, url: str, **_kwargs) -> requests.Response:
         media = self._route(url, r"media/(\d+)")
         if not media:
             raise ValueError("Unsupported WordPress delete through ActoNet")
-        return self._translate(url, "wp_media", lambda r: {"deleted": True},
-                               operation="delete", media_id=int(media[1]), confirm_live=self.confirm_live)
+        return self._translate(
+            url,
+            "wp_media",
+            lambda r: {"deleted": True},
+            operation="delete",
+            media_id=int(media[1]),
+            confirm_live=self.confirm_live,
+        )

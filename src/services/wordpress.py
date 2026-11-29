@@ -141,15 +141,19 @@ class YOWordPressUploader:
         """
         readiness: Dict[str, Dict[str, object]] = {}
         for site, config in cls.SITE_ENDPOINTS.items():
-            missing = actonet_wp.missing_settings() if actonet_wp.enabled(site) else [
-                name
-                for name, value in (
-                    ("url", config.get("url")),
-                    ("user", config.get("user")),
-                    ("app_password", config.get("password")),
-                )
-                if not value
-            ]
+            missing = (
+                actonet_wp.missing_settings()
+                if actonet_wp.enabled(site)
+                else [
+                    name
+                    for name, value in (
+                        ("url", config.get("url")),
+                        ("user", config.get("user")),
+                        ("app_password", config.get("password")),
+                    )
+                    if not value
+                ]
+            )
             result: Dict[str, object] = {
                 "status": "ready" if not missing else "blocked",
                 "missing": missing,
@@ -166,15 +170,19 @@ class YOWordPressUploader:
         if site not in cls.SITE_ENDPOINTS:
             return {"status": "blocked", "missing": ["site"]}
         config = cls.SITE_ENDPOINTS[site]
-        missing = actonet_wp.missing_settings() if actonet_wp.enabled(site) else [
-            name
-            for name, value in (
-                ("url", config.get("url")),
-                ("user", config.get("user")),
-                ("app_password", config.get("password")),
-            )
-            if not value
-        ]
+        missing = (
+            actonet_wp.missing_settings()
+            if actonet_wp.enabled(site)
+            else [
+                name
+                for name, value in (
+                    ("url", config.get("url")),
+                    ("user", config.get("user")),
+                    ("app_password", config.get("password")),
+                )
+                if not value
+            ]
+        )
         if missing:
             return {
                 "status": "blocked",
@@ -645,9 +653,7 @@ class YOWordPressUploader:
                 "delete_failures": [],
                 "content_update": committed,
             }
-        return self._delete_removed_media(
-            post_id, target_ids, removed_blocks=removed_blocks, content_update=committed
-        )
+        return self._delete_removed_media(post_id, target_ids, removed_blocks=removed_blocks, content_update=committed)
 
     def _delete_removed_media(
         self, post_id: int, target_ids: set[int], *, removed_blocks: int, content_update: Dict
