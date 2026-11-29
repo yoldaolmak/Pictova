@@ -18,6 +18,7 @@ from src.services.post_media_guard import (
     load_post_media_manifest,
     manifest_path as post_media_manifest_path,
     media_items_from_content,
+    record_pending_deletions,
     save_post_media_manifest,
 )
 from src.services import actonet_wp
@@ -198,7 +199,7 @@ class YOWordPressUploader:
         if actonet_wp.enabled(site):
             if actonet_wp.missing_settings():
                 raise ValueError(f"Missing ActoNet settings: {', '.join(actonet_wp.missing_settings())}")
-            self.session = actonet_wp.ActoNetSession()
+            self.session = actonet_wp.ActoNetSession(self.base_url)
             return
         if not self.base_url or not self.user or not self.password:
             raise ValueError(
@@ -593,6 +594,10 @@ class YOWordPressUploader:
 
         managed_items = list(manifest.get("media_items") or [])
         managed_ids = {int(item.get("media_id") or 0) for item in managed_items}
+        pending = {int(value) for value in manifest.get("pending_delete_media_ids") or []}
+        if delete_attachments and target_ids <= pending - managed_ids:
+            # Already out of the post; only the explicitly requested deletion is left.
+            return self._delete_removed_media(post_id, target_ids, removed_blocks=0, content_update={})
         unmanaged = sorted(target_ids - managed_ids)
         if unmanaged:
             return {"success": False, "error": "Refusing to remove untracked media", "media_ids": unmanaged}
@@ -629,24 +634,54 @@ class YOWordPressUploader:
         if not committed.get("success"):
             return {"success": False, "content_update": committed}
 
+        if not delete_attachments:
+            return {
+                "success": True,
+                "status": "success",
+                "post_id": post_id,
+                "removed_media_ids": sorted(target_ids),
+                "removed_blocks": removed_blocks,
+                "deleted_media_ids": [],
+                "delete_failures": [],
+                "content_update": committed,
+            }
+        return self._delete_removed_media(
+            post_id, target_ids, removed_blocks=removed_blocks, content_update=committed
+        )
+
+    def _delete_removed_media(
+        self, post_id: int, target_ids: set[int], *, removed_blocks: int, content_update: Dict
+    ) -> Dict:
+        """Try each deletion once; keep the survivors on record."""
         deleted: List[int] = []
         delete_failures: List[Dict] = []
-        if delete_attachments:
-            for media_id in sorted(target_ids):
-                deleted_result = self.delete_media(media_id)
-                if deleted_result.get("success"):
-                    deleted.append(media_id)
-                else:
-                    delete_failures.append(deleted_result)
-        return {
-            "success": True,
+        for media_id in sorted(target_ids):
+            deleted_result = self.delete_media(media_id)
+            if deleted_result.get("success"):
+                deleted.append(media_id)
+            else:
+                delete_failures.append(deleted_result)
+        pending = sorted(target_ids - set(deleted))
+        record_error = ""
+        try:
+            record_pending_deletions(self.site, post_id, add=set(pending), remove=set(deleted))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            record_error = str(exc)
+        complete = not pending and not record_error
+        result = {
+            "success": complete,
+            "status": "success" if complete else "partial",
             "post_id": post_id,
             "removed_media_ids": sorted(target_ids),
             "removed_blocks": removed_blocks,
             "deleted_media_ids": deleted,
+            "pending_delete_media_ids": pending,
             "delete_failures": delete_failures,
-            "content_update": committed,
+            "content_update": content_update,
         }
+        if record_error:
+            result["record_error"] = record_error
+        return result
 
     def fetch_post_context(self, post_id: int) -> Dict:
         endpoint = f"{self.base_url}/wp-json/wp/v2/posts/{post_id}?context=edit"
@@ -956,6 +991,17 @@ class YOWordPressUploader:
     ) -> Dict:
         expected_ids = [int(item.get("media_id") or 0) for item in media_items if item.get("media_id")]
         if not expected_ids:
+            try:
+                if load_post_media_manifest(self.site, post_id):
+                    save_post_media_manifest(
+                        site=self.site,
+                        post_id=post_id,
+                        media_items=[],
+                        content_raw=post.get("content_raw", "") or "",
+                        post_modified=post.get("modified", ""),
+                    )
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return {"success": False, "code": "media_manifest_write_failed", "error": str(exc)}
             return {
                 "success": True,
                 "updated": updated,
@@ -1280,12 +1326,10 @@ class YOWordPressUploader:
             # A word boundary prevents media 12 from matching media 123.
             return {int(value) for value in re.findall(r"wp-image-(\d+)\b", block, flags=re.I)}
 
-        def remove_if_managed(match: re.Match[str]) -> str:
-            nonlocal removed
-            block = match.group(0)
+        def is_managed(block: str) -> bool:
             block_ids = block_media_ids(block)
             if not block_ids & media_ids:
-                return block
+                return False
             if not block_ids <= media_ids:
                 raise ValueError("Managed media shares a Gutenberg block with untracked images")
 
@@ -1297,30 +1341,28 @@ class YOWordPressUploader:
                 if re.search(r"<img\b|<figcaption\b|<!-- wp:(?!gallery\b)", remainder, flags=re.I):
                     raise ValueError("Gallery contains editorial content outside managed image blocks")
 
-            removed += 1
-            return ""
+            return True
 
-        cleaned = re.sub(
-            r"<!-- wp:gallery\b.*?<!-- /wp:gallery -->\s*",
-            remove_if_managed,
-            content,
-            flags=re.S | re.I,
-        )
-        cleaned = re.sub(
-            r"<!-- wp:image\b.*?<!-- /wp:image -->\s*",
-            remove_if_managed,
-            cleaned,
-            flags=re.S | re.I,
-        )
+        cleaned = content
+        for name in ("gallery", "image"):
+            blocks = list(re.finditer(rf"<!-- wp:{name}\b.*?<!-- /wp:{name} -->", cleaned, flags=re.S | re.I))
+            # Back to front, so earlier positions stay valid.
+            for match in reversed(blocks):
+                if is_managed(match.group(0)):
+                    cleaned = _cut_block(cleaned, *match.span())
+                    removed += 1
         if not removed:
             return content, 0
-        cleaned = re.sub(
-            re.escape(AUTO_MEDIA_START) + r"\s*" + re.escape(AUTO_MEDIA_END) + r"\s*",
-            "",
-            cleaned,
-            flags=re.I,
-        )
-        return cleaned.strip() + ("\n" if cleaned.strip() else ""), removed
+        return _remove_auto_media_region(cleaned, only_empty=True), removed
+
+
+def _cut_block(content: str, start: int, end: int) -> str:
+    """Remove a block with the one blank line insertion put beside it, nothing else."""
+    if content[:start].endswith("\n\n"):
+        start -= 2
+    elif content.startswith("\n\n", end):
+        end += 2
+    return content[:start] + content[end:]
 
 
 def _strip_html(value: str) -> str:
@@ -1365,11 +1407,9 @@ def _insert_before_first_h2(content: str, block_html: str) -> str:
     else:
         match = re.search(r"<h2\b[^>]*>", content, flags=re.I)
         if not match:
-            return content.rstrip() + "\n\n" + block_html + "\n"
+            return content + "\n\n" + block_html
         insert_at = match.start()
-    prefix = content[:insert_at].rstrip()
-    suffix = content[insert_at:].lstrip()
-    return prefix + "\n\n" + block_html + "\n\n" + suffix
+    return content[:insert_at] + block_html + "\n\n" + content[insert_at:]
 
 
 def _normalize_text(value: str) -> str:
@@ -1504,9 +1544,7 @@ def _insert_block_after_heading(
             continue
 
         insert_at = match.end()
-        prefix = content[:insert_at].rstrip()
-        suffix = content[insert_at:].lstrip()
-        return prefix + "\n\n" + block_html + "\n\n" + suffix
+        return content[:insert_at] + "\n\n" + block_html + content[insert_at:]
 
     return content
 
@@ -1580,14 +1618,18 @@ def _extract_available_headings(content: str) -> list[dict]:
     return results
 
 
-def _remove_auto_media_region(content: str) -> str:
-    cleaned = re.sub(
-        re.escape(AUTO_MEDIA_START) + r".*?" + re.escape(AUTO_MEDIA_END) + r"\s*",
-        "",
-        content,
-        flags=re.S,
-    )
-    return cleaned.strip() + ("\n" if cleaned.strip() else "")
+def _remove_auto_media_region(content: str, *, only_empty: bool = False) -> str:
+    """Drop the auto-media region and its one separator, leaving every other byte."""
+    body = r"\s*" if only_empty else r".*?"
+    region = re.escape(AUTO_MEDIA_START) + body + re.escape(AUTO_MEDIA_END)
+    while match := re.search(region, content, flags=re.S):
+        start, end = match.span()
+        if content.startswith("\n\n", end):  # inserted before a heading
+            end += 2
+        elif content[:start].endswith("\n\n"):  # appended at the end
+            start -= 2
+        content = content[:start] + content[end:]
+    return content
 
 
 def _rollback_unreferenced_uploads(

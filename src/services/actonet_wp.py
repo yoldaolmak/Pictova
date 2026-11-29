@@ -18,6 +18,10 @@ import requests
 from src.utils.config import env_str
 
 SITE = "yoldaolmak"
+TARGETS = {
+    "yoldaolmak_prod": "https://yoldaolmak.com",
+    "yoldaolmak_staging": "https://staging.yoldaolmak.com",
+}
 
 
 def enabled(site: str) -> bool:
@@ -43,19 +47,25 @@ def _response(url: str, status: int, body: dict) -> requests.Response:
 
 
 class ActoNetSession:
-    def __init__(self) -> None:
+    def __init__(self, base_url: str) -> None:
         url = env_str("ACTONET_URL", "").rstrip("/")
         self.url = url if url.endswith("/mcp") else url + "/mcp"
         self.token = env_str("ACTONET_MODEL_TOKEN", "")
         self.site = env_str("PICTOVA_ACTONET_SITE", "yoldaolmak_prod")
         self.confirm_live = env_str("PICTOVA_ACTONET_CONFIRM_LIVE", "") == "1"
+        self.base_url = str(base_url or "").rstrip("/")
+        if TARGETS.get(self.site) != self.base_url:
+            raise ValueError(f"ActoNet target {self.site!r} does not serve {self.base_url!r}")
         self.http = requests.Session()
+        self._principal = ""
 
     def _call(self, name: str, **arguments) -> dict:
+        if name != "gateway_status":
+            arguments = {"site": self.site, **arguments}
         reply = self.http.post(
             self.url,
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                  "params": {"name": name, "arguments": {"site": self.site, **arguments}}},
+                  "params": {"name": name, "arguments": arguments}},
             headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream"},
             timeout=180,
             allow_redirects=False,
@@ -71,8 +81,28 @@ class ActoNetSession:
         result = self._call(name, **arguments)
         if not result.get("ok"):
             code = str(result.get("error_code", "ACTONET_FAILED"))
-            return _response(url, 400, {"code": code, "message": str(result.get("error", code))})
-        return _response(url, 200, body(result))
+            message = str(result.get("error", code))
+            if result.get("receipt_id"):
+                message += f" (ActoNet receipt {result['receipt_id']})"
+            return _response(url, 400, {"code": code, "message": message})
+        payload = body(result)
+        if result.get("receipt_id"):
+            payload["actonet_receipt"] = result["receipt_id"]
+        return _response(url, 200, payload)
+
+    def principal(self) -> str:
+        """Gateway, authenticated client and target this session acts as. No secret."""
+        if not self._principal:
+            result = self._call("gateway_status")
+            client = str((result.get("photos_bridge") or {}).get("caller_client") or "")
+            if not result.get("ok") or not client:
+                raise ValueError("ActoNet did not identify the caller")
+            self._principal = f"{self.url}#{client}@{self.site}"
+        return self._principal
+
+    def _route(self, url: str, pattern: str) -> re.Match[str] | None:
+        """Match a REST path on this session's own site only."""
+        return re.fullmatch(re.escape(self.base_url) + "/wp-json/wp/v2/" + pattern, url)
 
     def verify(self) -> dict:
         try:
@@ -81,12 +111,18 @@ class ActoNetSession:
             return {"status": "unreachable"}
         return {"status": "ready" if result.get("ok") else "rejected", "transport": "actonet"}
 
-    def get(self, url: str, **kwargs) -> requests.Response:
-        match = re.search(r"/wp-json/wp/v2/posts/(\d+)\?context=edit$", url)
-        if match:
+    def get(self, url: str, params: dict | None = None, **kwargs) -> requests.Response:
+        match = self._route(url, r"posts/(\d+)(\?context=edit)?")
+        # The edit context may arrive in the URL or as a parameter, never both or neither.
+        if match and (not params if match[2] else params == {"context": "edit"}):
+            wanted = int(match[1])
+
             def post(result: dict) -> dict:
                 row = result["post"]
+                if int(row.get("ID") or 0) != wanted or row.get("post_type") != "post":
+                    raise requests.exceptions.InvalidJSONError("ActoNet returned a different post")
                 return {
+                    "id": wanted,
                     "status": row.get("post_status", ""),
                     "slug": row.get("post_name", ""),
                     "modified": str(row.get("post_modified", "")).replace(" ", "T"),
@@ -95,33 +131,33 @@ class ActoNetSession:
                     "excerpt": {"raw": row.get("post_excerpt", "")},
                     "content": {"raw": row.get("post_content", "")},
                 }
-            return self._translate(url, "wp_read", post, action="get_post", post_id=int(match[1]))
+            return self._translate(url, "wp_read", post, action="get_post", post_id=wanted)
         if "/wp-json/" not in url:
-            return requests.get(url, **kwargs)  # public image check, no credential
+            return requests.get(url, params=params, **kwargs)  # public image check, no credential
         raise ValueError("Unsupported WordPress read through ActoNet")
 
     def post(self, url: str, data: bytes | None = None, json: dict | None = None,
              headers: dict | None = None, **_kwargs) -> requests.Response:
         live = {"confirm_live": self.confirm_live}
-        if url.endswith("/wp-json/wp/v2/media") and data is not None:
+        if self._route(url, "media") and data is not None:
             name = re.search(r'filename="([^"]+)"', (headers or {}).get("Content-Disposition", ""))
             return self._translate(
                 url, "wp_media", lambda r: {"id": r["media_id"], "source_url": r["url"]},
                 operation="upload", filename=safe_filename(name[1] if name else "image.webp"),
                 data_base64=base64.b64encode(data).decode(), **live)
-        media = re.search(r"/wp-json/wp/v2/media/(\d+)$", url)
+        media = self._route(url, r"media/(\d+)")
         if media and json is not None and set(json) <= {"title", "alt_text", "caption", "description", "post"}:
             fields = {("post_id" if key == "post" else key): value for key, value in json.items()}
             return self._translate(url, "wp_media", lambda r: {"id": r["media_id"]},
                                    operation="update", media_id=int(media[1]), **fields, **live)
-        post = re.search(r"/wp-json/wp/v2/posts/(\d+)$", url)
+        post = self._route(url, r"posts/(\d+)")
         if post and json is not None and set(json) == {"content"}:
             return self._translate(url, "wp_content_write", lambda r: {"id": r["post_id"]},
                                    post_id=int(post[1]), content=json["content"], **live)
         raise ValueError("Unsupported WordPress write through ActoNet")
 
     def delete(self, url: str, **_kwargs) -> requests.Response:
-        media = re.search(r"/wp-json/wp/v2/media/(\d+)$", url)
+        media = self._route(url, r"media/(\d+)")
         if not media:
             raise ValueError("Unsupported WordPress delete through ActoNet")
         return self._translate(url, "wp_media", lambda r: {"deleted": True},
