@@ -20,6 +20,7 @@ from src.services.post_media_guard import (
     media_items_from_content,
     save_post_media_manifest,
 )
+from src.services import actonet_wp
 from src.utils.config import env_str, load_project_env
 
 load_project_env()
@@ -139,7 +140,7 @@ class YOWordPressUploader:
         """
         readiness: Dict[str, Dict[str, object]] = {}
         for site, config in cls.SITE_ENDPOINTS.items():
-            missing = [
+            missing = actonet_wp.missing_settings() if actonet_wp.enabled(site) else [
                 name
                 for name, value in (
                     ("url", config.get("url")),
@@ -164,7 +165,7 @@ class YOWordPressUploader:
         if site not in cls.SITE_ENDPOINTS:
             return {"status": "blocked", "missing": ["site"]}
         config = cls.SITE_ENDPOINTS[site]
-        missing = [
+        missing = actonet_wp.missing_settings() if actonet_wp.enabled(site) else [
             name
             for name, value in (
                 ("url", config.get("url")),
@@ -194,6 +195,11 @@ class YOWordPressUploader:
         self.base_url = config["url"]
         self.user = config["user"]
         self.password = config["password"]
+        if actonet_wp.enabled(site):
+            if actonet_wp.missing_settings():
+                raise ValueError(f"Missing ActoNet settings: {', '.join(actonet_wp.missing_settings())}")
+            self.session = actonet_wp.ActoNetSession()
+            return
         if not self.base_url or not self.user or not self.password:
             raise ValueError(
                 f"Missing WordPress credentials for site: {site}; set "
@@ -251,6 +257,8 @@ class YOWordPressUploader:
 
     def verify_access(self) -> Dict[str, object]:
         """Return a compact live access status for this configured site."""
+        if isinstance(self.session, actonet_wp.ActoNetSession):
+            return self.session.verify()
         try:
             response = self.session.get(
                 f"{self.base_url}/wp-json/wp/v2/users/me?context=edit",
