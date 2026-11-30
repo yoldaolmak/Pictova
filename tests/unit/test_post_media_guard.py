@@ -279,7 +279,7 @@ def test_different_readback_is_not_success_and_deletes_nothing(tmp_path, monkeyp
 
     result = uploader.remove_managed_media_items(99, [2])
 
-    assert result["success"] is False and result["content_update"]["code"] == "post_content_mismatch"
+    assert result["success"] is False and result["content_update"]["code"] == "post_update_verification_failed"
     uploader.delete_media.assert_not_called()
     assert load_post_media_manifest("yoldaolmak", 99)["pending_delete_media_ids"] == [2]
 

@@ -1029,7 +1029,7 @@ class YOWordPressUploader:
         if (verified.get("content_raw", "") or "") != new_content:
             return {
                 "success": False,
-                "code": "post_content_mismatch",
+                "code": "post_update_verification_failed",
                 "error": "The post was written but reads back differently; read it before doing anything else",
             }
         return self._record_verified_media(
