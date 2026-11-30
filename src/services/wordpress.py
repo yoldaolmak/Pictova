@@ -15,6 +15,7 @@ import base64
 
 from src.services.post_media_guard import (
     assess_post_media,
+    extract_media_ids,
     load_post_media_manifest,
     manifest_path as post_media_manifest_path,
     media_items_from_content,
@@ -28,6 +29,22 @@ load_project_env()
 
 AUTO_MEDIA_START = "<!-- yo:auto-media:start -->"
 AUTO_MEDIA_END = "<!-- yo:auto-media:end -->"
+
+
+def _content_media_ids(post: Dict) -> set[int]:
+    return set(extract_media_ids(post.get("content_raw", "") or ""))
+
+
+def _is_missing_media(exc: requests.exceptions.RequestException) -> bool:
+    """The server says there is no such attachment, so an earlier deletion already happened."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return False
+    try:
+        code = response.json().get("code")
+    except (ValueError, AttributeError):
+        return False
+    return code in ("rest_post_invalid_id", "MEDIA_NOT_FOUND")
 
 
 def _request_error_detail(exc: requests.exceptions.RequestException) -> str:
@@ -571,6 +588,8 @@ class YOWordPressUploader:
             resp.raise_for_status()
             return {"success": True, "media_id": int(media_id)}
         except requests.exceptions.RequestException as exc:
+            if _is_missing_media(exc):
+                return {"success": True, "media_id": int(media_id), "already_absent": True}
             return {"success": False, "media_id": int(media_id), "error": _request_error_detail(exc)}
 
     def remove_managed_media_items(
@@ -606,6 +625,21 @@ class YOWordPressUploader:
         if delete_attachments and target_ids <= pending - managed_ids:
             # Already out of the post; only the explicitly requested deletion is left.
             return self._delete_removed_media(post_id, target_ids, removed_blocks=0, content_update={})
+        if delete_attachments and target_ids <= pending and not target_ids & _content_media_ids(post):
+            # An earlier removal reached the post but stopped before the manifest recorded it.
+            retained = managed_ids - target_ids
+            if retained <= _content_media_ids(post):
+                try:
+                    save_post_media_manifest(
+                        site=self.site,
+                        post_id=post_id,
+                        media_items=[],
+                        content_raw=post.get("content_raw", "") or "",
+                        post_modified=post.get("modified", ""),
+                    )
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    return {"success": False, "code": "media_manifest_write_failed", "error": str(exc)}
+                return self._delete_removed_media(post_id, target_ids, removed_blocks=0, content_update={})
         unmanaged = sorted(target_ids - managed_ids)
         if unmanaged:
             return {"success": False, "error": "Refusing to remove untracked media", "media_ids": unmanaged}
@@ -630,6 +664,20 @@ class YOWordPressUploader:
         if removed_blocks == 0:
             return {"success": False, "error": "Requested managed media blocks were not found"}
         remaining_items = [item for item in managed_items if int(item.get("media_id") or 0) not in target_ids]
+        if delete_attachments:
+            still_used = sorted(target_ids & _content_media_ids({"content_raw": cleaned_content}))
+            if still_used:
+                return {
+                    "success": False,
+                    "code": "media_still_referenced",
+                    "error": "Requested media is also used outside the managed blocks; nothing was changed",
+                    "media_ids": still_used,
+                }
+            # Written before the post loses these blocks, so an interruption cannot orphan them.
+            try:
+                record_pending_deletions(self.site, post_id, add=target_ids, remove=set())
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return {"success": False, "code": "media_manifest_write_failed", "error": str(exc)}
         committed = self._commit_post_content(
             post_id=post_id,
             original_content=current_content,
@@ -640,6 +688,8 @@ class YOWordPressUploader:
             removed_broken=removed_blocks,
         )
         if not committed.get("success"):
+            if delete_attachments and committed.get("code") == "post_content_conflict":
+                record_pending_deletions(self.site, post_id, add=set(), remove=target_ids - pending)
             return {"success": False, "content_update": committed}
 
         if not delete_attachments:
@@ -976,6 +1026,12 @@ class YOWordPressUploader:
         verified = self.fetch_post_context(post_id)
         if not verified:
             return {"success": False, "error": "Post update could not be verified"}
+        if (verified.get("content_raw", "") or "") != new_content:
+            return {
+                "success": False,
+                "code": "post_content_mismatch",
+                "error": "The post was written but reads back differently; read it before doing anything else",
+            }
         return self._record_verified_media(
             post_id=post_id,
             post=verified,
