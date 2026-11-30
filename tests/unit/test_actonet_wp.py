@@ -112,3 +112,16 @@ def test_insert_then_remove_restores_the_exact_content(uploader, original, headi
     placed = committed["new_content"]
     restored, removed = wp._remove_managed_media_blocks(placed, {n for n in range(1, count + 1)})
     assert removed == count and restored == original
+
+
+def test_content_write_carries_the_version_of_the_last_read_once(uploader):
+    wp, calls, reply = uploader
+    url = wp.base_url + "/wp-json/wp/v2/posts/7"
+    assert wp.session.post(url, json={"content": "new"}).json()["code"] == "VERSION_REQUIRED"
+    assert not calls
+    reply.update(ok=True, post=POST_ROW, version="a" * 64, post_id=7)
+    wp.session.get(url + "?context=edit")
+    assert wp.session.post(url, json={"content": "new"}).status_code == 200
+    assert calls[-1][0] == "wp_content_write" and calls[-1][1]["expected_version"] == "a" * 64
+    assert wp.session.post(url, json={"content": "again"}).status_code == 400
+    assert len(calls) == 2

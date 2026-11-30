@@ -58,6 +58,7 @@ class ActoNetSession:
             raise ValueError(f"ActoNet target {self.site!r} does not serve {self.base_url!r}")
         self.http = requests.Session()
         self._principal = ""
+        self._versions: dict[int, str] = {}  # post id -> version of the last content read
 
     def _call(self, name: str, **arguments) -> dict:
         if name != "gateway_status":
@@ -120,6 +121,7 @@ class ActoNetSession:
                 row = result["post"]
                 if int(row.get("ID") or 0) != wanted or row.get("post_type") != "post":
                     raise requests.exceptions.InvalidJSONError("ActoNet returned a different post")
+                self._versions[wanted] = str(result.get("version") or "")
                 return {
                     "id": wanted,
                     "status": row.get("post_status", ""),
@@ -165,12 +167,18 @@ class ActoNetSession:
             )
         post = self._route(url, r"posts/(\d+)")
         if post and json is not None and set(json) == {"content"}:
+            # The gateway writes only over the exact state this session last read, once.
+            version = self._versions.pop(int(post[1]), "")
+            if not version:
+                message = "Read the post through this session before writing it"
+                return _response(url, 400, {"code": "VERSION_REQUIRED", "message": message})
             return self._translate(
                 url,
                 "wp_content_write",
                 lambda r: {"id": r["post_id"]},
                 post_id=int(post[1]),
                 content=json["content"],
+                expected_version=version,
                 **live,
             )
         raise ValueError("Unsupported WordPress write through ActoNet")
