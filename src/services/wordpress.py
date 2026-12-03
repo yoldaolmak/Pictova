@@ -622,13 +622,22 @@ class YOWordPressUploader:
         managed_items = list(manifest.get("media_items") or [])
         managed_ids = {int(item.get("media_id") or 0) for item in managed_items}
         pending = {int(value) for value in manifest.get("pending_delete_media_ids") or []}
+        content_ids = _content_media_ids(post)
         if delete_attachments and target_ids <= pending - managed_ids:
+            still_used = sorted(target_ids & content_ids)
+            if still_used:
+                return {
+                    "success": False,
+                    "code": "media_still_referenced",
+                    "error": "Requested media is still referenced in post content; nothing was deleted",
+                    "media_ids": still_used,
+                }
             # Already out of the post; only the explicitly requested deletion is left.
             return self._delete_removed_media(post_id, target_ids, removed_blocks=0, content_update={})
-        if delete_attachments and target_ids <= pending and not target_ids & _content_media_ids(post):
+        if delete_attachments and target_ids <= pending and not target_ids & content_ids:
             # An earlier removal reached the post but stopped before the manifest recorded it.
             retained = managed_ids - target_ids
-            if retained <= _content_media_ids(post):
+            if retained <= content_ids:
                 try:
                     save_post_media_manifest(
                         site=self.site,

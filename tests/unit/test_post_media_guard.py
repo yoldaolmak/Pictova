@@ -313,3 +313,41 @@ def test_already_absent_attachment_counts_as_deleted():
     uploader.session.delete.return_value = response
 
     assert uploader.delete_media(2) == {"success": True, "media_id": 2, "already_absent": True}
+
+
+def test_retry_refuses_deletion_when_pending_media_is_reintroduced_in_content(tmp_path, monkeypatch):
+    monkeypatch.setenv("PICTOVA_POST_MANIFEST_DIR", str(tmp_path))
+    initial_content = '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    save_post_media_manifest(
+        site="yoldaolmak",
+        post_id=99,
+        media_items=[{"media_id": 2, "url": "https://example.com/2.webp", "file": "two.webp", "heading": "Two"}],
+        content_raw=initial_content,
+    )
+    uploader = object.__new__(YOWordPressUploader)
+    uploader.site = "yoldaolmak"
+    uploader.base_url = "https://example.com"
+    state = {"content_raw": initial_content, "modified": "v1"}
+    uploader.fetch_post_context = lambda post_id: dict(state)
+    uploader.session = MagicMock()
+    uploader.session.post.side_effect = lambda url, **kw: state.update(content_raw=kw["json"]["content"]) or MagicMock()
+    uploader.delete_media = MagicMock(return_value={"success": False, "media_id": 2, "error": "MEDIA_IN_USE"})
+
+    first = uploader.remove_managed_media_items(99, [2], delete_attachments=True)
+    assert first["success"] is False and first["pending_delete_media_ids"] == [2]
+
+    # Reintroduce media ID 2 into post content while manifest still has managed_ids=set() and pending={2}.
+    state["content_raw"] = '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    uploader.delete_media = MagicMock(return_value={"success": True, "media_id": 2})
+
+    retried = uploader.remove_managed_media_items(99, [2], delete_attachments=True)
+
+    assert retried["success"] is False
+    assert retried["code"] == "media_still_referenced"
+    assert retried["media_ids"] == [2]
+    uploader.delete_media.assert_not_called()
+    uploader.session.delete.assert_not_called()
+    uploader.session.post.assert_called_once()
+    manifest = load_post_media_manifest("yoldaolmak", 99)
+    assert manifest["expected_media_ids"] == []
+    assert manifest["pending_delete_media_ids"] == [2]
