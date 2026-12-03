@@ -1,6 +1,9 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
+import requests
+
 from src.services.post_media_guard import (
     assess_post_media,
     load_post_media_manifest,
@@ -208,3 +211,143 @@ def test_remove_managed_media_items_keeps_retained_manifest_items(tmp_path, monk
     assert "wp-image-1" in new_content and "wp-image-2" not in new_content
     assert [item["media_id"] for item in remaining] == [1]
     uploader.delete_media.assert_called_once_with(2)
+
+
+def test_removing_the_last_item_empties_the_manifest_and_keeps_failed_deletion(tmp_path, monkeypatch):
+    monkeypatch.setenv("PICTOVA_POST_MANIFEST_DIR", str(tmp_path))
+    content = '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    save_post_media_manifest(
+        site="yoldaolmak",
+        post_id=99,
+        media_items=[{"media_id": 2, "url": "https://example.com/2.webp", "file": "two.webp", "heading": "Two"}],
+        content_raw=content,
+    )
+    uploader = object.__new__(YOWordPressUploader)
+    uploader.site = "yoldaolmak"
+    uploader.base_url = "https://example.com"
+    state = {"content_raw": content, "modified": "v1"}
+    uploader.fetch_post_context = lambda post_id: dict(state)
+    uploader.session = MagicMock()
+    uploader.session.post.side_effect = lambda url, **kw: state.update(content_raw=kw["json"]["content"]) or MagicMock()
+    uploader.delete_media = MagicMock(return_value={"success": False, "media_id": 2, "error": "MEDIA_IN_USE"})
+
+    result = uploader.remove_managed_media_items(99, [2])
+
+    assert result["success"] is False and result["status"] == "partial"
+    assert result["pending_delete_media_ids"] == [2]
+    manifest = load_post_media_manifest("yoldaolmak", 99)
+    assert manifest["expected_media_ids"] == [] and manifest["pending_delete_media_ids"] == [2]
+
+    uploader.delete_media = MagicMock(return_value={"success": True, "media_id": 2})
+    retried = uploader.remove_managed_media_items(99, [2])
+
+    assert retried["success"] is True and retried["deleted_media_ids"] == [2]
+    assert "pending_delete_media_ids" not in load_post_media_manifest("yoldaolmak", 99)
+    uploader.session.post.assert_called_once()
+
+
+def _two_image_post(tmp_path, monkeypatch):
+    monkeypatch.setenv("PICTOVA_POST_MANIFEST_DIR", str(tmp_path))
+    content = (
+        '<!-- wp:image {"id":1} --><img class="wp-image-1"/><!-- /wp:image -->\n'
+        '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    )
+    save_post_media_manifest(
+        site="yoldaolmak",
+        post_id=99,
+        media_items=[
+            {"media_id": 1, "url": "https://example.com/1.webp", "heading": "One"},
+            {"media_id": 2, "url": "https://example.com/2.webp", "heading": "Two"},
+        ],
+        content_raw=content,
+    )
+    uploader = object.__new__(YOWordPressUploader)
+    uploader.site = "yoldaolmak"
+    uploader.base_url = "https://example.com"
+    uploader.session = MagicMock()
+    uploader.delete_media = MagicMock(return_value={"success": True})
+    state = {"content_raw": content, "modified": "v1"}
+    uploader.fetch_post_context = lambda post_id: dict(state)
+    return uploader, state
+
+
+def test_different_readback_is_not_success_and_deletes_nothing(tmp_path, monkeypatch):
+    uploader, state = _two_image_post(tmp_path, monkeypatch)
+    uploader.session.post.side_effect = lambda url, **kw: (
+        state.update(content_raw=kw["json"]["content"] + " altered") or MagicMock()
+    )
+
+    result = uploader.remove_managed_media_items(99, [2])
+
+    assert result["success"] is False and result["content_update"]["code"] == "post_update_verification_failed"
+    uploader.delete_media.assert_not_called()
+    assert load_post_media_manifest("yoldaolmak", 99)["pending_delete_media_ids"] == [2]
+
+
+def test_interrupted_removal_keeps_the_intent_and_finishes_later(tmp_path, monkeypatch):
+    uploader, state = _two_image_post(tmp_path, monkeypatch)
+
+    def crash(url, **kwargs):
+        assert load_post_media_manifest("yoldaolmak", 99)["pending_delete_media_ids"] == [2]
+        state.update(content_raw=kwargs["json"]["content"])
+        raise KeyboardInterrupt
+
+    uploader.session.post.side_effect = crash
+    with pytest.raises(KeyboardInterrupt):
+        uploader.remove_managed_media_items(99, [2])
+
+    result = uploader.remove_managed_media_items(99, [2])
+
+    assert result["success"] is True and result["deleted_media_ids"] == [2]
+    manifest = load_post_media_manifest("yoldaolmak", 99)
+    assert manifest["expected_media_ids"] == [1] and "pending_delete_media_ids" not in manifest
+    uploader.session.post.assert_called_once()
+
+
+def test_already_absent_attachment_counts_as_deleted():
+    response = requests.Response()
+    response.status_code, response._content = 404, b'{"code": "rest_post_invalid_id"}'
+    uploader = object.__new__(YOWordPressUploader)
+    uploader.base_url = "https://example.com"
+    uploader.session = MagicMock()
+    uploader.session.delete.return_value = response
+
+    assert uploader.delete_media(2) == {"success": True, "media_id": 2, "already_absent": True}
+
+
+def test_retry_refuses_deletion_when_pending_media_is_reintroduced_in_content(tmp_path, monkeypatch):
+    monkeypatch.setenv("PICTOVA_POST_MANIFEST_DIR", str(tmp_path))
+    initial_content = '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    save_post_media_manifest(
+        site="yoldaolmak",
+        post_id=99,
+        media_items=[{"media_id": 2, "url": "https://example.com/2.webp", "file": "two.webp", "heading": "Two"}],
+        content_raw=initial_content,
+    )
+    uploader = object.__new__(YOWordPressUploader)
+    uploader.site = "yoldaolmak"
+    uploader.base_url = "https://example.com"
+    state = {"content_raw": initial_content, "modified": "v1"}
+    uploader.fetch_post_context = lambda post_id: dict(state)
+    uploader.session = MagicMock()
+    uploader.session.post.side_effect = lambda url, **kw: state.update(content_raw=kw["json"]["content"]) or MagicMock()
+    uploader.delete_media = MagicMock(return_value={"success": False, "media_id": 2, "error": "MEDIA_IN_USE"})
+
+    first = uploader.remove_managed_media_items(99, [2], delete_attachments=True)
+    assert first["success"] is False and first["pending_delete_media_ids"] == [2]
+
+    # Reintroduce media ID 2 into post content while manifest still has managed_ids=set() and pending={2}.
+    state["content_raw"] = '<!-- wp:image {"id":2} --><img class="wp-image-2"/><!-- /wp:image -->'
+    uploader.delete_media = MagicMock(return_value={"success": True, "media_id": 2})
+
+    retried = uploader.remove_managed_media_items(99, [2], delete_attachments=True)
+
+    assert retried["success"] is False
+    assert retried["code"] == "media_still_referenced"
+    assert retried["media_ids"] == [2]
+    uploader.delete_media.assert_not_called()
+    uploader.session.delete.assert_not_called()
+    uploader.session.post.assert_called_once()
+    manifest = load_post_media_manifest("yoldaolmak", 99)
+    assert manifest["expected_media_ids"] == []
+    assert manifest["pending_delete_media_ids"] == [2]

@@ -166,8 +166,26 @@ def save_post_media_manifest(
         "expected_media_ids": [item["media_id"] for item in final_items],
         "media_items": final_items,
     }
+    if existing.get("pending_delete_media_ids"):
+        payload["pending_delete_media_ids"] = existing["pending_delete_media_ids"]
 
-    path = manifest_path(site, post_id)
+    return _write_manifest(manifest_path(site, post_id), payload)
+
+
+def record_pending_deletions(site: str, post_id: int, *, add: set, remove: set) -> None:
+    """Remember attachments that left the post but still exist in the library."""
+    payload = load_post_media_manifest(site, post_id)
+    if payload is None:
+        return
+    pending = ({int(value) for value in payload.get("pending_delete_media_ids") or []} | add) - remove
+    payload.pop("pending_delete_media_ids", None)
+    if pending:
+        payload["pending_delete_media_ids"] = sorted(pending)
+    payload.pop("manifest_path", None)
+    _write_manifest(manifest_path(site, post_id), payload)
+
+
+def _write_manifest(path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w",
