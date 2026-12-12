@@ -13,12 +13,15 @@ def publish_processed_images(
     post_id: int,
     processed_images: List[str],
     metadata_dict: Dict[str, Dict[str, Any]],
+    approved_gateway_revision: tuple[str, str] | None = None,
 ) -> Dict[str, Any]:
+    approval = {"approved_gateway_revision": approved_gateway_revision} if approved_gateway_revision is not None else {}
     return upload_images_batch(
         image_files=processed_images,
         metadata_dict=metadata_dict,
         post_id=post_id,
         site=site,
+        **approval,
     )
 
 

@@ -1760,6 +1760,8 @@ def upload_images_batch(
     metadata_dict: Dict,  # filepath → {alt, title, caption, description}
     post_id: int,
     site: str = "yoldaolmak",
+    *,
+    approved_gateway_revision: tuple[str, str] | None = None,
 ) -> Dict:
     """Upload multiple processed images and attach to post
 
@@ -1779,6 +1781,16 @@ def upload_images_batch(
         "uploaded": [],
         "failed": [],
     }
+
+    if approved_gateway_revision is not None:
+        try:
+            if not isinstance(uploader.session, actonet_wp.ActoNetSession):
+                raise ValueError("Approved gateway revision requires ActoNet transport")
+            version, principal = approved_gateway_revision
+            uploader.session.bind_approved_revision(post_id, version, principal)
+        except (ValueError, requests.exceptions.RequestException):
+            results["failed"].append({"error": "Approved gateway revision or principal unavailable"})
+            return results
 
     guard = uploader.guard_post_media(post_id)
     results["media_guard"] = guard
