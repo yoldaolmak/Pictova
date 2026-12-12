@@ -607,6 +607,7 @@ def execute_native_attach(
     constraints: Dict[str, Any],
     selection_loader: Callable[[], Dict[str, Any]] | None = None,
     expected_post_digest: str | None = None,
+    approved_gateway_revision: tuple[str, str] | None = None,
 ) -> Dict[str, Any]:
     failure = _validate_execute_request(
         site=site,
@@ -635,6 +636,7 @@ def execute_native_attach(
             constraints=constraints,
             selection_loader=selection_loader,
             expected_post_digest=expected_post_digest,
+            approved_gateway_revision=approved_gateway_revision,
         )
     finally:
         _release_attach_lock(lock)
@@ -648,6 +650,7 @@ def _execute_native_attach_locked(
     constraints: Dict[str, Any],
     selection_loader: Callable[[], Dict[str, Any]] | None = None,
     expected_post_digest: str | None = None,
+    approved_gateway_revision: tuple[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Run one attach while this post's process lock is held."""
 
@@ -777,11 +780,14 @@ def _execute_native_attach_locked(
         post_context=post_context,
         work_dir=processed.get("work_dir"),
     )
+    approval = ({"approved_gateway_revision": approved_gateway_revision}
+                if approved_gateway_revision is not None else {})
     published = publish_processed_images(
         site=site,
         post_id=request["post_id"],
         processed_images=finalized_files,
         metadata_dict=finalized_metadata,
+        **approval,
     )
     status, publish_reason, needs_reconciliation = classify_publish_result(
         published, warnings=bool(selection_warnings or blocked)
