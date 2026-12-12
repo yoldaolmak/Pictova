@@ -199,7 +199,10 @@ class ActoNetSession:
                     return _response(
                         url,
                         409,
-                        {"code": "APPROVED_REVISION_CONFLICT", "message": "Approved revision unavailable or already consumed"},
+                        {
+                            "code": "APPROVED_REVISION_CONFLICT",
+                            "message": "Approved revision unavailable or already consumed",
+                        },
                     )
                 # Consume before the request: a timeout cannot authorize a second write.
                 self._approved_write_attempted = True
