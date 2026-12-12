@@ -780,8 +780,7 @@ def _execute_native_attach_locked(
         post_context=post_context,
         work_dir=processed.get("work_dir"),
     )
-    approval = ({"approved_gateway_revision": approved_gateway_revision}
-                if approved_gateway_revision is not None else {})
+    approval = {"approved_gateway_revision": approved_gateway_revision} if approved_gateway_revision is not None else {}
     published = publish_processed_images(
         site=site,
         post_id=request["post_id"],

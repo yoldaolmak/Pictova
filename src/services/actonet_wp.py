@@ -64,9 +64,15 @@ class ActoNetSession:
 
     def bind_approved_revision(self, post_id: int, version: str, principal: str) -> None:
         """Pin the reviewed gateway revision; later reads cannot rebase its authority."""
-        if (type(post_id) is not int or post_id <= 0 or not isinstance(version, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", version) or not principal
-                or self.principal() != principal or self._approved_revision is not None):
+        if (
+            type(post_id) is not int
+            or post_id <= 0
+            or not isinstance(version, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", version)
+            or not principal
+            or self.principal() != principal
+            or self._approved_revision is not None
+        ):
             raise ValueError("Invalid or changed approved gateway revision/principal")
         self._approved_revision = (post_id, version)
 
@@ -132,8 +138,11 @@ class ActoNetSession:
                 if int(row.get("ID") or 0) != wanted or row.get("post_type") != "post":
                     raise requests.exceptions.InvalidJSONError("ActoNet returned a different post")
                 observed = str(result.get("version") or "")
-                if (self._approved_revision is not None and not self._approved_write_attempted
-                        and (wanted, observed) != self._approved_revision):
+                if (
+                    self._approved_revision is not None
+                    and not self._approved_write_attempted
+                    and (wanted, observed) != self._approved_revision
+                ):
                     self._versions.pop(wanted, None)
                     raise requests.exceptions.InvalidJSONError("Post differs from the approved gateway revision")
                 self._versions[wanted] = observed
@@ -187,7 +196,11 @@ class ActoNetSession:
             version = self._versions.pop(int(post[1]), "")
             if self._approved_revision is not None:
                 if self._approved_write_attempted or (int(post[1]), version) != self._approved_revision:
-                    return _response(url, 409, {"code": "APPROVED_REVISION_CONFLICT", "message": "Approved revision unavailable or already consumed"})
+                    return _response(
+                        url,
+                        409,
+                        {"code": "APPROVED_REVISION_CONFLICT", "message": "Approved revision unavailable or already consumed"},
+                    )
                 # Consume before the request: a timeout cannot authorize a second write.
                 self._approved_write_attempted = True
             if not version:
