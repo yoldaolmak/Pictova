@@ -112,11 +112,14 @@ class JobRegistry:
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
                 continue
             records.append(value)
-        records.sort(key=lambda value: value["created_at"], reverse=True)
-        # The operation receipt is retained separately; keep only the most
-        # recent bounded job-status snapshots in the local registry.
+        # Prefer unresolved receipts over successful history, even when
+        # the unresolved receipts are older. A crash may leave overflow.
+        records.sort(key=lambda value: (value["status"] != "success", value["created_at"]), reverse=True)
         for record in records[_MAX_JOBS:]:
-            (self._directory / f"{record['job_id']}.json").unlink(missing_ok=True)
+            if record["status"] == "success":
+                (self._directory / f"{record['job_id']}.json").unlink(missing_ok=True)
+        # Unresolved overflow remains on disk. A full unresolved registry
+        # refuses new admissions; do not silently discard evidence.
         for record in records[:_MAX_JOBS]:
             if record["status"] in {"queued", "running"}:
                 record["status"] = "interrupted"
@@ -141,15 +144,25 @@ class JobRegistry:
             "error": None,
         }
         with self._lock:
-            oldest = (
-                min(self._jobs.values(), key=lambda item: item["created_at"]) if len(self._jobs) >= _MAX_JOBS else None
-            )
+            oldest = None
+            if len(self._jobs) >= _MAX_JOBS:
+                oldest = min(
+                    (item for item in self._jobs.values() if item["status"] == "success"),
+                    key=lambda item: item["created_at"],
+                    default=None,
+                )
+                if oldest is None:
+                    raise RuntimeError("Job capacity exhausted; reconcile unresolved receipts before new work")
             # A failed new write must not erase an older durable receipt.
             self._persist(job)
-            self._jobs[job_id] = job
             if oldest:
+                try:
+                    (self._directory / f"{oldest['job_id']}.json").unlink(missing_ok=True)
+                except OSError:
+                    (self._directory / f"{job_id}.json").unlink(missing_ok=True)
+                    raise
                 self._jobs.pop(oldest["job_id"])
-                (self._directory / f"{oldest['job_id']}.json").unlink(missing_ok=True)
+            self._jobs[job_id] = job
         thread = threading.Thread(
             target=self._run_job,
             kwargs={"job_id": job_id, "runner": runner, "payload": dict(payload)},

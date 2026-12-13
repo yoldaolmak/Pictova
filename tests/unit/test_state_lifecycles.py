@@ -325,6 +325,81 @@ def test_persist_failure_never_starts_paid_job(monkeypatch, tmp_path):
     runner.assert_not_called()
 
 
+def _capacity_receipt(reg, number, status, created):
+    job = {
+        "job_id": f"00000000-0000-0000-0000-{number:012d}",
+        "kind": "studio_attach",
+        "status": status,
+        "created_at": created,
+        "updated_at": created,
+        "payload": {"post_id": 71},
+        "result": None,
+        "error": None,
+    }
+    reg._persist(job)
+    reg._jobs[job["job_id"]] = job
+    return job
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "partial", "failed", "interrupted"])
+def test_capacity_refusal_preserves_unresolved_receipt(monkeypatch, tmp_path, status):
+    from src.pictova.app import state
+
+    monkeypatch.setattr(state, "_MAX_JOBS", 1)
+    reg = state.JobRegistry(directory=tmp_path)
+    job = _capacity_receipt(reg, 1, status, state._utc_now())
+    receipt = tmp_path / f"{job['job_id']}.json"
+    before = receipt.read_bytes()
+    worker = MagicMock()
+    monkeypatch.setattr(state.threading, "Thread", worker)
+    runner = MagicMock()
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        reg.create_job(kind="studio_attach", payload={}, runner=runner)
+    assert receipt.read_bytes() == before
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert reg.get_job(job["job_id"])["status"] == status
+    worker.assert_not_called()
+    runner.assert_not_called()
+
+
+def test_capacity_evicts_success_not_older_unresolved(monkeypatch, tmp_path):
+    from src.pictova.app import state
+
+    monkeypatch.setattr(state, "_MAX_JOBS", 2)
+    reg = state.JobRegistry(directory=tmp_path)
+    unresolved = _capacity_receipt(reg, 1, "running", "2026-01-01T00:00:00+00:00")
+    success = _capacity_receipt(reg, 2, "success", "2026-01-02T00:00:00+00:00")
+    monkeypatch.setattr(state.threading, "Thread", MagicMock())
+    new = reg.create_job(kind="studio_attach", payload={}, runner=MagicMock())
+    assert reg.get_job(unresolved["job_id"])["status"] == "running"
+    assert (tmp_path / f"{unresolved['job_id']}.json").exists()
+    assert not (tmp_path / f"{success['job_id']}.json").exists()
+    assert reg.get_job(new["job_id"])["status"] == "queued"
+    assert len(reg.list_jobs()) == 2
+
+
+def test_restore_preserves_unresolved_overflow_and_refuses_admission(monkeypatch, tmp_path):
+    from datetime import timedelta
+    from src.pictova.app import state
+
+    monkeypatch.setattr(state, "_MAX_JOBS", 1)
+    reg = state.JobRegistry(directory=tmp_path)
+    now = datetime.now(timezone.utc)
+    older = _capacity_receipt(reg, 1, "partial", (now - timedelta(minutes=2)).isoformat())
+    running = _capacity_receipt(reg, 2, "running", (now - timedelta(minutes=1)).isoformat())
+    success = _capacity_receipt(reg, 3, "success", now.isoformat())
+    restored = state.JobRegistry(directory=tmp_path)
+    assert len(restored.list_jobs()) == 1
+    assert restored.get_job(running["job_id"])["status"] == "interrupted"
+    assert (tmp_path / f"{older['job_id']}.json").exists()
+    assert not (tmp_path / f"{success['job_id']}.json").exists()
+    worker = MagicMock()
+    monkeypatch.setattr(state.threading, "Thread", worker)
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        restored.create_job(kind="studio_attach", payload={}, runner=MagicMock())
+    worker.assert_not_called()
+
+
 def _scan_db(tmp_path):
     db = tmp_path / "assets.db"
     con = sqlite3.connect(db)
