@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- Bounded job admission preserves unresolved receipts and refuses new work if no successful snapshot can be evicted; restart keeps unresolved overflow on disk.
 - Verified WordPress Gutenberg insertion and manifest evidence now determine native and legacy publish outcomes; upload-only successes are rejected.
 - Partial, failed and interrupted jobs are distinct across the server and Studio UI. Short-lived Studio plans survive failed enqueue attempts without double submission.
 - Authenticated job-state receipts survive process restarts without automatically replaying paid writes; stale jobs are marked interrupted.
