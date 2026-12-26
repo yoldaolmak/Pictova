@@ -1589,21 +1589,25 @@ def _insert_block_after_heading(
         return False
 
     pattern = re.compile(
-        r"<!-- wp:heading(?:\s+\{.*?\})? -->\s*<h(?P<level>[1-6])\b[^>]*>.*?</h(?P=level)>\s*<!-- /wp:heading -->",
+        r"<!-- wp:heading(?:\s+\{.*?\})? -->\s*"
+        r"<h(?P<level>[1-6])\b[^>]*>(?P<inner>.*?)</h(?P=level)>\s*<!-- /wp:heading -->",
         flags=re.S | re.I,
     )
     target = _normalize_text(heading_text)
 
-    for match in pattern.finditer(content):
-        level = int(match.group("level"))
-        if heading_level and level != heading_level:
-            continue
+    headings = [
+        match
+        for match in pattern.finditer(content)
+        if (not heading_level or int(match.group("level")) == heading_level)
+        and target in _normalize_text(match.group(0))
+        and not _inside_code_like_block(content, match.start(), match.end())
+    ]
+    # A heading with exactly this name is the target, also when it has no room: the image never moves on to
+    # another heading that only contains the name. Without an exact one, a containing heading still counts.
+    exact = [match for match in headings if _normalize_text(match.group("inner")) == target]
 
-        heading_block = match.group(0)
-        if target not in _normalize_text(heading_block):
-            continue
-        if _inside_code_like_block(content, match.start(), match.end()):
-            continue
+    for match in exact or headings:
+        level = int(match.group("level"))
 
         # Guardrail: skip insertion when an image already exists directly
         # above/below the heading, or with only one paragraph gap.
