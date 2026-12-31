@@ -43,6 +43,39 @@ def test_select_diverse_rows_suppresses_visual_near_duplicates(monkeypatch):
     assert [row["source_id"] for row in selected] == ["same-a", "different"]
 
 
+def test_real_perceptual_hash_abstains_on_uninformative_images(tmp_path):
+    from PIL import Image
+
+    rows = []
+    for i, color in enumerate(((255, 0, 0), (0, 255, 0), (0, 0, 255))):
+        name = f"flat-{i}"
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", (90, 80), color).save(path)
+        row = _row(name, created_at=f"2026-06-{17+i}T10:00:00+03:00", latitude=38.60, longitude=26.50)
+        row["source_path"] = str(path)
+        rows.append(row)
+    assert [main._perceptual_hash(row["source_path"]) for row in rows] == [None] * 3
+    assert [row["source_id"] for row in main._select_diverse_rows(rows, 3)] == ["flat-0", "flat-1", "flat-2"]
+
+
+def test_real_perceptual_hash_preserves_informative_duplicate_control(tmp_path):
+    from PIL import Image
+
+    rows = []
+    for i, inverse in enumerate((False, False, True)):
+        name = f"stripe-{i}"
+        path = tmp_path / f"{name}.png"
+        im = Image.new("RGB", (90, 80))
+        im.putdata([(255, 255, 255) if (x // 10) % 2 == int(inverse) else (0, 0, 0) for y in range(80) for x in range(90)])
+        im.save(path)
+        row = _row(name, created_at=f"2026-06-{17+i}T10:00:00+03:00", latitude=38.60, longitude=26.50)
+        row["source_path"] = str(path)
+        rows.append(row)
+    a, b, c = [main._perceptual_hash(row["source_path"]) for row in rows]
+    assert a is not None and a == b and c is not None and (a ^ c).bit_count() > 8
+    assert [row["source_id"] for row in main._select_diverse_rows(rows, 3)] == ["stripe-0", "stripe-2"]
+
+
 def test_hero_score_reads_sqlite_style_rows_without_get():
     class Row:
         def __init__(self, values):
