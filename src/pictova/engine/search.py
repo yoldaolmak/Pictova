@@ -195,7 +195,9 @@ def _perceptual_hash(path: str, hash_size: int = 8) -> int | None:
         offset = row * width
         for column in range(hash_size):
             value = (value << 1) | int(pixels[offset + column] > pixels[offset + column + 1])
-    return value
+    # Uniform comparison bits cannot distinguish visual content. Abstain rather
+    # than suppress unrelated photos as near duplicates.
+    return None if value in (0, (1 << (hash_size * hash_size)) - 1) else value
 
 
 def _contains_people(row: Any) -> bool:
