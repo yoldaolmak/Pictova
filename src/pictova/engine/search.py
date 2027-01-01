@@ -324,13 +324,20 @@ def search_semantic_assets(
     except Exception:
         expanded_terms = [location_query]
 
-    # Sorguyu normalize et — Türkçe karakterleri koru, FTS unicode61 halleder
-    # Tüm expanded terimleri birleştir
-    combined_query = " ".join(expanded_terms[:4])  # ilk 4 terim
-    query_clean = re.sub(r"[^\w\s]", " ", combined_query, flags=re.UNICODE).strip()
-    tokens = [t for t in re.split(r"\s+", query_clean) if len(t) >= 3]
-    if not tokens:
+    # Each expansion is an alternative place name, not a required word in
+    # the original query. Keep AND within one name (e.g. "Roma Trastevere").
+    # Keep the existing bounded expansion and LIKE fallback vocabulary.
+    token_groups = [
+        [
+            token
+            for token in re.split(r"\s+", re.sub(r"[^\w\s]", " ", term, flags=re.UNICODE).strip())
+            if len(token) >= 3
+        ]
+        for term in expanded_terms[:4]
+    ]
+    if not token_groups or not token_groups[0]:
         return []
+    tokens = [token for group in token_groups for token in group]
 
     filter_keys = {
         _FILTER_ALIASES.get(_ascii_normalize(item.strip()), "")
@@ -339,8 +346,10 @@ def search_semantic_assets(
     }
     allow_people = bool(filter_keys & {"insan", "portrait"})
 
-    # FTS5 MATCH sorgusu — her token AND mantığıyla, prefix match için *
-    fts_query = " ".join(f'"{t}"*' for t in tokens)
+    # Search the actual requested place first. Only use alternative names
+    # to fill a shortage, keeping the direct matches ahead of expanded ones.
+    fts_queries = [" ".join(f'"{t}"*' for t in group) for group in token_groups if group]
+    fts_query = fts_queries[0]
 
     # İçerik filtresi SQL (Dinamik)
     content_sql_parts = []
@@ -401,6 +410,18 @@ def search_semantic_assets(
             # FTS MATCH hatası (özel karakter vb.) → LIKE fallback.
             # Yalnızca sqlite hatası yutulur; programlama hatası yukarı çıkar.
             rows = []
+
+        if len(rows) < count and len(fts_queries) > 1:
+            alias_query = " OR ".join(f"({query})" for query in fts_queries[1:])
+            try:
+                alias_rows = conn.execute(sql, [alias_query] + content_sql_params + [max(count * 4, 30)]).fetchall()
+            except sqlite3.Error:
+                alias_rows = []
+            seen_ids = {row["source_id"] for row in rows}
+            for row in alias_rows:
+                if row["source_id"] not in seen_ids:
+                    rows.append(row)
+                    seen_ids.add(row["source_id"])
 
         # FTS sonuç yetersizse LIKE fallback (tek token, city/state_province)
         if len(rows) < count and tokens:
