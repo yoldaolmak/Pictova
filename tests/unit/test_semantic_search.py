@@ -111,3 +111,52 @@ def test_select_diverse_rows_excludes_people_unless_requested(monkeypatch):
         row["source_id"]
         for row in main._select_diverse_rows([person, coast], 2, allow_people=True)
     ] == ["person", "coast"]
+
+
+def test_semantic_search_keeps_direct_place_matches_before_aliases(tmp_path, monkeypatch):
+    # Public heading metadata is enough to exercise the index contract; no
+    # private photos, GPS, or publishing dependencies are used.
+    import sqlite3
+
+    db = tmp_path / "visual_memory.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE asset_index (source_path TEXT, filename TEXT, quality_score REAL,"
+            " selection_score REAL, activity TEXT, scene TEXT, location TEXT, city TEXT,"
+            " state_province TEXT, country TEXT, title TEXT, description TEXT, summary TEXT,"
+            " orientation TEXT, ai_keywords_json TEXT, source_id TEXT, created_at TEXT,"
+            " latitude REAL, longitude REAL, vision_scan_status TEXT, people_json TEXT,"
+            " apple_labels_json TEXT, vision_labels_json TEXT, is_personal INT)"
+        )
+        conn.execute(
+            "CREATE VIRTUAL TABLE asset_search USING fts5("
+            "source_id UNINDEXED, document, tokenize='unicode61')"
+        )
+        entries = [
+            ("direct", "Çarıklı Kilise Kapadokya", "landmark", 1.0),
+            ("both", "Kapadokya Göreme", "landmark", 0.5),
+            ("museum", "Göreme açıkhava müzesi", "landmark", 9.0),
+            ("park", "Göreme milli parkı", "nature", 8.0),
+            ("foreign", "Fethiye tekne turları", "coast", 10.0),
+            ("rome", "Roma", "landmark", 10.0),
+            ("trastevere", "Roma Trastevere", "landmark", 1.0),
+        ]
+        for key, title, scene, score in entries:
+            conn.execute(
+                "INSERT INTO asset_index "
+                "(source_id, source_path, title, scene, selection_score, quality_score,"
+                " vision_scan_status, is_personal) VALUES (?, ?, ?, ?, ?, ?, 'done', 0)",
+                (key, f"/fixture/{key}.jpg", title, scene, score, score),
+            )
+            conn.execute("INSERT INTO asset_search VALUES (?, ?)", (key, title))
+    monkeypatch.setattr(main, "get_visual_memory_db_path", lambda: db)
+
+    assert main.search_semantic_assets("kapadokya", 1) == ["/fixture/direct.jpg"]
+    assert main.search_semantic_assets("kapadokya", 4) == [
+        "/fixture/direct.jpg", "/fixture/both.jpg", "/fixture/museum.jpg", "/fixture/park.jpg"
+    ]
+    assert main.search_semantic_assets("kapadokya", 4, "mimari") == [
+        "/fixture/direct.jpg", "/fixture/both.jpg", "/fixture/museum.jpg"
+    ]
+    assert main.search_semantic_assets("Roma Trastevere", 2) == ["/fixture/trastevere.jpg"]
+
